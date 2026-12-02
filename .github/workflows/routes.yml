@@ -37,7 +37,24 @@ jobs:
           LINK = os.environ.get('LINK', '').strip()
           UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36'
           BEGIN, END = '=====ROUTES_BEGIN=====', '=====ROUTES_END====='
-          RX = re.compile('route', re.I)
+
+          # Les 10 routes (et seulement elles) : nom exact, majuscules ignorees
+          ROUTE_NAMES = {n.lower() for n in [
+              'DefaultRoute',
+              'routechunk_default_short_train_tops_moving_combined',
+              'route_section_group_default_expert',
+              'route_section_group_default_special',
+              'routeSection_default_bonus_short',
+              'routeSection_default_bonus_long',
+              'route_section_default_short_1_track',
+              'routeChunk_default_bonus_long',
+              'routeChunk_default_short_1_track',
+              'routeChunk_default_bonus_short',
+          ]}
+
+          def is_route(name):
+              return str(name).strip().lower() in ROUTE_NAMES
+
           PRIMARY = re.compile(r'(^|/)(resources\.assets|data\.unity3d)$', re.I)
           FALLBACK = re.compile(r'(\.assets|\.unity3d|\.bundle)$', re.I)
           WORK = tempfile.mkdtemp(prefix='routes_')
@@ -188,7 +205,7 @@ jobs:
                       cur = father_go(tr)
                       if cur is None or cur not in objs:
                           return False
-                      if RX.search(str(tt(cur).get('m_Name', ''))):
+                      if is_route(tt(cur).get('m_Name', '')):
                           return True
                       n += 1
                   return False
@@ -225,7 +242,7 @@ jobs:
                   if objs[pid].type.name != 'GameObject':
                       continue
                   name = str(tt(pid).get('m_Name', ''))
-                  if RX.search(name) and not route_ancestor(pid):
+                  if is_route(name) and not route_ancestor(pid):
                       n = rootcount.get(name, 0); rootcount[name] = n + 1
                       visit(pid, name + ('~%d' % n if n else ''), None)
               return nodes, gos
@@ -293,10 +310,12 @@ jobs:
                           continue
                       if gos:
                           res.append(dict(member=member, local=lp, env=env, sf=sf, nodes=nodes, gos=gos, unit=os.path.basename(member)))
+                          roots = sorted({i['label'].split('~')[0] for i in gos.values() if i['parent'] is None})
                           print('  routes dans %s : %d GameObjects' % (res[-1]['unit'], len(gos)))
+                          print('  routes trouvees (%d/10) : %s' % (len(roots), roots))
               if not res:
                   diag(path)
-                  die('aucune route trouvee dans ce fichier')
+                  die('aucune des 10 routes trouvee dans ce fichier')
               return res
 
           # ---------- scripts (MonoBehaviour) : en-tete propre a la version, corps = les donnees ----------
@@ -379,7 +398,7 @@ jobs:
                       body = raw[header_len(raw):]
                       mbs.append([l, base64.b64encode(body).decode(), find_slots(body, label_of)])
                   snap['units'].append({'unit': s['unit'], 'gos': gos, 'mbs': mbs})
-                  print('  %s : %d routes (GameObjects), %d scripts' % (s['unit'], len(gos), len(mbs)))
+                  print('  %s : %d GameObjects, %d scripts' % (s['unit'], len(gos), len(mbs)))
               text = encode(snap)
               os.makedirs('out', exist_ok=True)
               open('out/routes.txt', 'w').write(BEGIN + '\n' + text + '\n' + END + '\n')
@@ -501,5 +520,5 @@ jobs:
           python3 routes.py
       - uses: actions/upload-artifact@v5
         with:
-          name: routes-${{ inputs.mode }}
+          name: routes-export
           path: out/
