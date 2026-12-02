@@ -89,10 +89,26 @@ jobs:
               return dest
 
           # ---------- ouverture (IPA/APK -> fichiers Unity a l'interieur) ----------
+          SKIP = re.compile(r'\.(so|dex|png|jpg|ogg|mp3|xml|arsc|ttf|json|resS|resource|meta|txt|bin|dat|properties|version)$', re.I)
+
           def units(path):
               z = zipfile.ZipFile(path)
               names = [i for i in z.infolist() if not i.is_dir()]
-              sel = [i for i in names if PRIMARY.search(i.filename)] or [i for i in names if FALLBACK.search(i.filename)]
+              sel = [i for i in names if PRIMARY.search(i.filename)]
+              if not sel:
+                  # pas de resources.assets / data.unity3d : on prend les fichiers de Data/ (noms en hash)
+                  # qui sont des bundles Unity, ou qui contiennent le mot "route"
+                  for i in names:
+                      fn = i.filename
+                      if ('/Data/' not in fn and not fn.startswith('Data/')) or SKIP.search(fn) or i.file_size < 64:
+                          continue
+                      with z.open(i) as f:
+                          head = f.read(8)
+                      if head.startswith((b'UnityFS', b'UnityWeb', b'UnityRaw')):
+                          sel.append(i)
+                      elif i.file_size < 400 * 1024 * 1024 and b'oute' in z.read(i):
+                          sel.append(i)
+              print('  %d fichier(s) Unity a lire dans le zip' % len(sel))
               out = []
               for k, info in enumerate(sel):
                   d = os.path.join(WORK, 'u%d' % k)
