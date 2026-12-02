@@ -12,7 +12,7 @@ on:
         required: true
         default: ""
       routes_text:
-        description: "apply : colle ici le texte donne par export (sinon il lit routes.txt du depot)"
+        description: "apply : colle un LIEN (MediaFire...) vers routes.txt ou vers le zip routes-export, ou le texte lui-meme"
         required: false
         default: ""
 permissions:
@@ -62,7 +62,7 @@ jobs:
                   if m:
                       return 'https://drive.google.com/uc?export=download&id=' + m.group(1)
               if 'mediafire.com' in h:
-                  page = os.path.join(WORK, 'page.html')
+                  page = os.path.join(WORK, 'page_%d.html' % len(os.listdir(WORK)))
                   http_get(url, page)
                   html = open(page, 'r', errors='ignore').read()
                   m = re.search(r'data-scrambled-url="([^"]+)"', html)
@@ -319,11 +319,37 @@ jobs:
 
           def decode(text):
               m = re.search(re.escape(BEGIN) + r'(.*?)' + re.escape(END), text, re.S)
-              body = re.sub(r'\s+', '', m.group(1) if m else text)
+              raw = m.group(1) if m else text
+              # ignore les numeros de ligne / horodatages colles par erreur
+              toks = [t for t in raw.split()
+                      if not re.fullmatch(r'\d{1,6}', t)
+                      and not re.match(r'\d{4}-\d\d-\d\dT', t)]
+              body = re.sub(r'[^A-Za-z0-9+/]', '', ''.join(toks))
+              body += '=' * (-len(body) % 4)
               try:
                   return json.loads(zlib.decompress(base64.b64decode(body)))
-              except Exception:
-                  die('texte des routes illisible (copie en entier, de BEGIN a END ?)')
+              except Exception as e:
+                  die('texte des routes illisible (%d caracteres lus, %r). Texte coupe ? Utilise plutot un lien vers le zip routes-export.' % (len(body), e))
+
+          def load_routes_text():
+              text = os.environ.get('ROUTES_TEXT', '').strip()
+              if re.match(r'https?://', text):
+                  link = text.split()[0]
+                  url = resolve(link)
+                  dest = os.path.join(WORK, 'routes_in')
+                  print('Telechargement des routes :', url.split('?')[0])
+                  http_get(url, dest)
+                  print('  %d octets' % os.path.getsize(dest))
+                  if zipfile.is_zipfile(dest):
+                      z = zipfile.ZipFile(dest)
+                      names = [n for n in z.namelist() if n.lower().endswith('.txt')]
+                      if not names:
+                          die('aucun .txt dans le zip des routes')
+                      return z.read(names[0]).decode('utf-8', 'ignore')
+                  return open(dest, 'r', errors='ignore').read()
+              if not text and os.path.isfile('routes.txt'):
+                  text = open('routes.txt').read()
+              return text
 
           # ======================= EXPORT : lit seulement, ne modifie rien =======================
           def do_export():
@@ -344,18 +370,14 @@ jobs:
               text = encode(snap)
               os.makedirs('out', exist_ok=True)
               open('out/routes.txt', 'w').write(BEGIN + '\n' + text + '\n' + END + '\n')
-              print('\nTexte de %d caracteres. Copie tout ce qui est entre les deux lignes (BEGIN / END) :\n' % len(text))
-              print(BEGIN)
-              print(text)
-              print(END)
+              print('\nTexte de %d caracteres, enregistre dans out/routes.txt (artefact routes-export).' % len(text))
+              print('Telecharge l artefact, envoie-le sur MediaFire, puis colle le lien dans routes_text pour apply.')
 
           # ======================= APPLY : copie les routes dans l'autre fichier =======================
           def do_apply():
-              text = os.environ.get('ROUTES_TEXT', '').strip()
-              if not text and os.path.isfile('routes.txt'):
-                  text = open('routes.txt').read()
+              text = load_routes_text()
               if not text:
-                  die('colle le texte des routes dans routes_text (ou mets-le dans routes.txt)')
+                  die('colle un lien (MediaFire...) vers routes.txt ou vers le zip routes-export dans routes_text')
               snap = decode(text)
               path = fetch(LINK)
               scopes = scan_all(path)
