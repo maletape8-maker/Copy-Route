@@ -201,6 +201,54 @@ jobs:
                       visit(pid, name + ('~%d' % n if n else ''), None)
               return nodes, gos
 
+          def diag(path):
+              from collections import Counter
+              print('\n===== DIAGNOSTIC (copie tout ce bloc et envoie-le moi) =====')
+              z = zipfile.ZipFile(path)
+              infos = [i for i in z.infolist() if not i.is_dir()]
+              print('%d fichiers dans le zip. Les 30 plus gros :' % len(infos))
+              for i in sorted(infos, key=lambda i: -i.file_size)[:30]:
+                  try:
+                      with z.open(i) as f:
+                          magic = f.read(8)
+                  except Exception:
+                      magic = b''
+                  print('  %11d  %-70s %r' % (i.file_size, i.filename[-70:], magic[:7]))
+              print('Fichiers qui contiennent le texte "route" dans leurs octets :')
+              for i in infos:
+                  if re.search(r'\.(so|dex|png|jpg|ogg|mp3|xml|arsc|ttf|RSA|SF|MF)$', i.filename, re.I):
+                      continue
+                  try:
+                      data = z.read(i)
+                  except Exception:
+                      continue
+                  c = len(re.findall(rb'[Rr]oute', data))
+                  if c:
+                      print('  %6d x  %s' % (c, i.filename))
+              z.close()
+              print('Fichiers Unity ouverts avec UnityPy :')
+              us = units(path)
+              print('  %d fichier(s) choisi(s) : %s' % (len(us), [m for m, _ in us][:10]))
+              for member, lp in us:
+                  o = open_unit(lp)
+                  if not o:
+                      continue
+                  for sf in o[1]:
+                      objs = sf.objects
+                      cnt = Counter(ob.type.name for ob in objs.values())
+                      print('  %s [%s] : %d objets, types : %s' % (member, getattr(sf, 'name', ''), len(objs), dict(cnt.most_common(8))))
+                      names = []
+                      for pid in sorted(objs.keys()):
+                          if objs[pid].type.name == 'GameObject':
+                              try:
+                                  names.append(str(objs[pid].read_typetree().get('m_Name', '')))
+                              except Exception as e:
+                                  names.append('<erreur %r>' % (e,))
+                                  break
+                      r = [n for n in names if 'oute' in n]
+                      print('    %d GameObjects, %d avec "route" ; exemples : %s' % (len(names), len(r), (r or names)[:12]))
+              print('===== FIN DIAGNOSTIC =====')
+
           def scan_all(path):
               res = []
               for member, lp in units(path):
@@ -218,6 +266,7 @@ jobs:
                           res.append(dict(member=member, local=lp, env=env, sf=sf, nodes=nodes, gos=gos, unit=os.path.basename(member)))
                           print('  routes dans %s : %d GameObjects' % (res[-1]['unit'], len(gos)))
               if not res:
+                  diag(path)
                   die('aucune route trouvee dans ce fichier')
               return res
 
