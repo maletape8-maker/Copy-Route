@@ -1,0 +1,405 @@
+name: Routes (enregistrer / copier)
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "export = lire un IPA/APK et donner le texte des routes | apply = copier ce texte dans un autre IPA/APK"
+        type: choice
+        options: [export, apply]
+        default: export
+      link:
+        description: "Lien MediaFire (ou direct) de l'IPA/APK"
+        required: true
+        default: ""
+      routes_text:
+        description: "apply : colle ici le texte donne par export (sinon il lit routes.txt du depot)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+jobs:
+  routes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Routes
+        env:
+          MODE: ${{ inputs.mode }}
+          LINK: ${{ inputs.link }}
+          ROUTES_TEXT: ${{ inputs.routes_text }}
+        run: |
+          pip install UnityPy
+          cat > routes.py <<'PYEOF'
+          import sys, os, re, json, zlib, base64, struct, zipfile, shutil, tempfile, urllib.request, urllib.parse
+
+          MODE = os.environ.get('MODE', 'export').strip()
+          LINK = os.environ.get('LINK', '').strip()
+          UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36'
+          BEGIN, END = '=====ROUTES_BEGIN=====', '=====ROUTES_END====='
+          RX = re.compile('route', re.I)
+          PRIMARY = re.compile(r'(^|/)(resources\.assets|data\.unity3d)$', re.I)
+          FALLBACK = re.compile(r'(\.assets|\.unity3d|\.bundle)$', re.I)
+          WORK = tempfile.mkdtemp(prefix='routes_')
+
+          def die(msg):
+              sys.exit('ERREUR : ' + msg + '\nRien n\'est modifie.')
+
+          # ---------- telechargement (MediaFire, Dropbox, Drive, lien direct) ----------
+          def http_get(url, dest):
+              req = urllib.request.Request(url, headers={'User-Agent': UA})
+              with urllib.request.urlopen(req) as r, open(dest, 'wb') as f:
+                  shutil.copyfileobj(r, f)
+
+          def resolve(url):
+              u = urllib.parse.urlparse(url)
+              h = u.netloc.lower()
+              if 'dropbox.com' in h:
+                  q = [(k, v) for k, v in urllib.parse.parse_qsl(u.query) if k not in ('dl', 'raw')] + [('dl', '1')]
+                  return urllib.parse.urlunparse(u._replace(query=urllib.parse.urlencode(q)))
+              if 'drive.google.com' in h:
+                  m = re.search(r'/file/d/([^/]+)', u.path) or re.search(r'[?&]id=([^&]+)', url)
+                  if m:
+                      return 'https://drive.google.com/uc?export=download&id=' + m.group(1)
+              if 'mediafire.com' in h:
+                  page = os.path.join(WORK, 'page.html')
+                  http_get(url, page)
+                  html = open(page, 'r', errors='ignore').read()
+                  m = re.search(r'data-scrambled-url="([^"]+)"', html)
+                  if m:
+                      return base64.b64decode(m.group(1)).decode()
+                  m = re.search(r'https://download\d*\.mediafire\.com/[^"\' <>]+', html)
+                  if m:
+                      return m.group(0)
+                  die('lien MediaFire non resolu')
+              return url
+
+          def fetch(link):
+              if not re.match(r'https?://', link):
+                  if not os.path.isfile(link):
+                      die('fichier introuvable : ' + link)
+                  return link
+              url = resolve(link)
+              dest = os.path.join(WORK, 'game_in')
+              print('Telechargement :', url.split('?')[0])
+              http_get(url, dest)
+              print('  %d octets' % os.path.getsize(dest))
+              if not zipfile.is_zipfile(dest):
+                  die('le fichier telecharge n\'est pas un IPA/APK (lien direct ? page web ?)')
+              return dest
+
+          # ---------- ouverture (IPA/APK -> fichiers Unity a l'interieur) ----------
+          def units(path):
+              z = zipfile.ZipFile(path)
+              names = [i for i in z.infolist() if not i.is_dir()]
+              sel = [i for i in names if PRIMARY.search(i.filename)] or [i for i in names if FALLBACK.search(i.filename)]
+              out = []
+              for k, info in enumerate(sel):
+                  d = os.path.join(WORK, 'u%d' % k)
+                  os.makedirs(d, exist_ok=True)
+                  lp = os.path.join(d, os.path.basename(info.filename))
+                  with z.open(info) as s, open(lp, 'wb') as f:
+                      shutil.copyfileobj(s, f)
+                  out.append((info.filename, lp))
+              z.close()
+              return out
+
+          def is_bundle(lp):
+              with open(lp, 'rb') as f:
+                  return f.read(8).startswith((b'UnityFS', b'UnityWeb', b'UnityRaw'))
+
+          def open_unit(lp):
+              try:
+                  import UnityPy
+                  env = UnityPy.load(lp)
+              except Exception as e:
+                  print('  ignore %s : %r' % (os.path.basename(lp), e))
+                  return None
+              sfs = list(getattr(env, 'assets', None) or [])
+              if not sfs and hasattr(getattr(env, 'file', None), 'objects'):
+                  sfs = [env.file]
+              return env, sfs
+
+          # ---------- detection des routes : par NOMS (pas de pathID) ----------
+          def pos_key(t):
+              p = t.get('m_LocalPosition', {}) or {}
+              return '%.3f,%.3f,%.3f' % (p.get('x', 0), p.get('y', 0), p.get('z', 0))
+
+          def scan_sf(sf):
+              objs = sf.objects
+              cache = {}
+              def tt(pid):
+                  if pid not in cache:
+                      cache[pid] = objs[pid].read_typetree()
+                  return cache[pid]
+              def comps_of(g):
+                  res = []
+                  for idx, c in enumerate(g.get('m_Component', [])):
+                      pp = c.get('component') or c.get('second') or c
+                      cp = pp.get('m_PathID')
+                      if pp.get('m_FileID', 0) == 0 and cp in objs:
+                          res.append((idx, cp))
+                  return res
+              def tr_of(comps):
+                  for _, cp in comps:
+                      if objs[cp].type.name in ('Transform', 'RectTransform'):
+                          return cp
+                  return None
+              def father_go(tr):
+                  f = tt(tr).get('m_Father', {}).get('m_PathID', 0)
+                  if f and f in objs:
+                      return tt(f).get('m_GameObject', {}).get('m_PathID')
+                  return None
+              def route_ancestor(gpid):
+                  cur, n = gpid, 0
+                  while n < 60:
+                      tr = tr_of(comps_of(tt(cur)))
+                      if tr is None:
+                          return False
+                      cur = father_go(tr)
+                      if cur is None or cur not in objs:
+                          return False
+                      if RX.search(str(tt(cur).get('m_Name', ''))):
+                          return True
+                      n += 1
+                  return False
+              nodes, gos, seen = {}, {}, set()
+              def visit(gpid, label, parent):
+                  if gpid in seen:
+                      return
+                  seen.add(gpid)
+                  comps = comps_of(tt(gpid))
+                  tr = tr_of(comps)
+                  info = {'label': label, 'tr': tr, 'parent': parent, 'children': [], 'comps': [c for _, c in comps]}
+                  gos[gpid] = info
+                  nodes[gpid] = ('GameObject', label)
+                  for idx, cp in comps:
+                      tn = objs[cp].type.name
+                      nodes[cp] = (tn, '%s#%d:%s' % (label, idx, tn))
+                  if tr is None:
+                      return
+                  kids = []
+                  for ch in tt(tr).get('m_Children', []):
+                      if ch.get('m_FileID', 0) == 0 and ch.get('m_PathID') in objs:
+                          k = tt(ch['m_PathID']).get('m_GameObject', {}).get('m_PathID')
+                          if k in objs:
+                              kids.append(k)
+                  info['children'] = kids
+                  counts = {}
+                  for k in kids:
+                      kc = comps_of(tt(k)); ktr = tr_of(kc)
+                      base = '%s@%s' % (tt(k).get('m_Name', ''), pos_key(tt(ktr)) if ktr else '')
+                      n = counts.get(base, 0); counts[base] = n + 1
+                      visit(k, '%s/%s%s' % (label, base, '~%d' % n if n else ''), gpid)
+              rootcount = {}
+              for pid in sorted(objs.keys()):
+                  if objs[pid].type.name != 'GameObject':
+                      continue
+                  name = str(tt(pid).get('m_Name', ''))
+                  if RX.search(name) and not route_ancestor(pid):
+                      n = rootcount.get(name, 0); rootcount[name] = n + 1
+                      visit(pid, name + ('~%d' % n if n else ''), None)
+              return nodes, gos
+
+          def scan_all(path):
+              res = []
+              for member, lp in units(path):
+                  o = open_unit(lp)
+                  if not o:
+                      continue
+                  env, sfs = o
+                  for sf in sfs:
+                      try:
+                          nodes, gos = scan_sf(sf)
+                      except Exception as e:
+                          print('  scan impossible (%s) : %r' % (os.path.basename(lp), e))
+                          continue
+                      if gos:
+                          res.append(dict(member=member, local=lp, env=env, sf=sf, nodes=nodes, gos=gos, unit=os.path.basename(member)))
+                          print('  routes dans %s : %d GameObjects' % (res[-1]['unit'], len(gos)))
+              if not res:
+                  die('aucune route trouvee dans ce fichier')
+              return res
+
+          # ---------- scripts (MonoBehaviour) : en-tete propre a la version, corps = les donnees ----------
+          def header_len(raw):
+              n = struct.unpack_from('<i', raw, 28)[0]
+              if n < 0 or n > 1000:
+                  raise ValueError('en-tete MonoBehaviour inattendu')
+              return 32 + ((n + 3) & ~3)
+
+          def find_slots(body, label_of):
+              slots, q = [], 0
+              while q + 12 <= len(body):
+                  if struct.unpack_from('<i', body, q)[0] == 0:
+                      pid = struct.unpack_from('<q', body, q + 4)[0]
+                      if pid > 0 and pid in label_of:
+                          slots.append((q, label_of[pid]))
+                          q += 12
+                          continue
+                  q += 4
+              return slots
+
+          def build_body(body, slots, l2p):
+              b = bytearray(body)
+              for off, lab in slots:
+                  if lab not in l2p:
+                      die('objet "%s" introuvable dans le fichier cible' % lab)
+                  struct.pack_into('<iq', b, off, 0, l2p[lab])
+              return bytes(b)
+
+          def encode(snap):
+              s = base64.b64encode(zlib.compress(json.dumps(snap, separators=(',', ':')).encode(), 9)).decode()
+              return '\n'.join(s[i:i + 110] for i in range(0, len(s), 110))
+
+          def decode(text):
+              m = re.search(re.escape(BEGIN) + r'(.*?)' + re.escape(END), text, re.S)
+              body = re.sub(r'\s+', '', m.group(1) if m else text)
+              try:
+                  return json.loads(zlib.decompress(base64.b64decode(body)))
+              except Exception:
+                  die('texte des routes illisible (copie en entier, de BEGIN a END ?)')
+
+          # ======================= EXPORT : lit seulement, ne modifie rien =======================
+          def do_export():
+              scopes = scan_all(fetch(LINK))
+              snap = {'v': 2, 'units': []}
+              for s in scopes:
+                  label_of = {pid: l for pid, (t, l) in s['nodes'].items()}
+                  gos = [l for (t, l) in s['nodes'].values() if t == 'GameObject']
+                  mbs = []
+                  for pid, (t, l) in s['nodes'].items():
+                      if t != 'MonoBehaviour':
+                          continue
+                      raw = bytes(s['sf'].objects[pid].get_raw_data())
+                      body = raw[header_len(raw):]
+                      mbs.append([l, base64.b64encode(body).decode(), find_slots(body, label_of)])
+                  snap['units'].append({'unit': s['unit'], 'gos': gos, 'mbs': mbs})
+                  print('  %s : %d routes (GameObjects), %d scripts' % (s['unit'], len(gos), len(mbs)))
+              text = encode(snap)
+              os.makedirs('out', exist_ok=True)
+              open('out/routes.txt', 'w').write(BEGIN + '\n' + text + '\n' + END + '\n')
+              print('\nTexte de %d caracteres. Copie tout ce qui est entre les deux lignes (BEGIN / END) :\n' % len(text))
+              print(BEGIN)
+              print(text)
+              print(END)
+
+          # ======================= APPLY : copie les routes dans l'autre fichier =======================
+          def do_apply():
+              text = os.environ.get('ROUTES_TEXT', '').strip()
+              if not text and os.path.isfile('routes.txt'):
+                  text = open('routes.txt').read()
+              if not text:
+                  die('colle le texte des routes dans routes_text (ou mets-le dans routes.txt)')
+              snap = decode(text)
+              path = fetch(LINK)
+              scopes = scan_all(path)
+              used, plans = set(), []
+              for u in snap['units']:
+                  best, bm = None, None
+                  for k, s in enumerate(scopes):
+                      if k in used:
+                          continue
+                      have = {i['label'] for i in s['gos'].values()}
+                      miss = [l for l in u['gos'] if l not in have]
+                      if bm is None or len(miss) < len(bm) or (len(miss) == len(bm) and s['unit'] == u['unit']):
+                          best, bm = k, miss
+                  if best is None or bm:
+                      die('les routes ne correspondent pas dans %s (%d objets introuvables, ex: %s)' % (u['unit'], len(bm or []), (bm or ['-'])[:3]))
+                  used.add(best)
+                  plans.append((scopes[best], u))
+
+              replaced = {}
+              for s, u in plans:
+                  sf, objs = s['sf'], s['sf'].objects
+                  keep = set(u['gos'])
+                  roots = {l.split('/')[0] for l in keep}
+                  l2p = {l: pid for pid, (t, l) in s['nodes'].items()}
+                  dead, detach = set(), {}
+                  def collect(g):
+                      dead.add(g)
+                      dead.update(s['gos'][g]['comps'])
+                      for k in s['gos'][g]['children']:
+                          collect(k)
+                  for g, info in s['gos'].items():
+                      lab = info['label']
+                      if lab.split('/')[0] in roots and lab not in keep and info['parent'] is not None \
+                              and s['gos'][info['parent']]['label'] in keep:
+                          collect(g)
+                          ptr = s['gos'][info['parent']]['tr']
+                          detach.setdefault(ptr, set()).add(info['tr'])
+                  new_raws = {}
+                  for lab, b64, slots in u['mbs']:
+                      pid = l2p.get(lab)
+                      if pid is None or pid in dead or s['nodes'][pid][0] != 'MonoBehaviour':
+                          die('script "%s" introuvable dans la cible' % lab)
+                      raw = bytes(objs[pid].get_raw_data())
+                      nb = build_body(base64.b64decode(b64), slots, {l: p for l, p in l2p.items() if p not in dead})
+                      new_raws[pid] = raw[:header_len(raw)] + nb
+                  print('  %s : %d objets supprimes, %d scripts remplaces' % (s['unit'], len(dead), len(new_raws)))
+                  for ptr, cids in detach.items():
+                      tree = objs[ptr].read_typetree()
+                      before = len(tree['m_Children'])
+                      tree['m_Children'] = [c for c in tree['m_Children'] if c['m_PathID'] not in cids]
+                      if len(tree['m_Children']) != before - len(cids):
+                          die('enfants non retires du Transform %d' % ptr)
+                      objs[ptr].save_typetree(tree)
+                  for pid, raw in new_raws.items():
+                      if not hasattr(objs[pid], 'set_raw_data'):
+                          die('UnityPy trop ancien : pip install -U UnityPy')
+                      objs[pid].set_raw_data(raw)
+                  for pid in dead:
+                      del objs[pid]
+                  if is_bundle(s['local']):
+                      try:
+                          data = s['env'].file.save(packer='original')
+                      except Exception:
+                          data = s['env'].file.save()
+                  else:
+                      data = sf.save()
+                  orig = os.path.getsize(s['local'])
+                  print('  %s : %d -> %d octets' % (s['unit'], orig, len(data)))
+                  if len(data) < orig * 0.5 or len(data) > orig * 1.5:
+                      print('  ATTENTION : taille inhabituelle')
+                  vp = os.path.join(WORK, 'verify_' + s['unit'])
+                  open(vp, 'wb').write(data)
+                  o = open_unit(vp)
+                  ok = False
+                  if o:
+                      for vs in o[1]:
+                          try:
+                              vn, vg = scan_sf(vs)
+                          except Exception:
+                              continue
+                          vl = {i['label'] for i in vg.values() if i['label'].split('/')[0] in roots}
+                          if vl != keep:
+                              continue
+                          vl2p = {l: p for p, (t, l) in vn.items()}
+                          if all(bytes(vs.objects[vl2p[lab]].get_raw_data())[header_len(bytes(vs.objects[vl2p[lab]].get_raw_data())):]
+                                 == build_body(base64.b64decode(b64), slots, vl2p) for lab, b64, slots in u['mbs']):
+                              ok = True
+                  if not ok:
+                      die('controle apres ecriture echoue pour ' + s['unit'])
+                  print('  controle : relecture OK')
+                  replaced[s['member']] = data
+
+              zin = zipfile.ZipFile(path)
+              ext = '.ipa' if any(n.startswith('Payload/') for n in zin.namelist()) else '.apk'
+              os.makedirs('out', exist_ok=True)
+              out = 'out/game_routes' + ext
+              with zipfile.ZipFile(out, 'w') as zo:
+                  for item in zin.infolist():
+                      zo.writestr(item, replaced[item.filename] if item.filename in replaced else zin.read(item),
+                                  compress_type=zipfile.ZIP_DEFLATED)
+              zin.close()
+              print('\nFichier pret : %s (%d octets)' % (out, os.path.getsize(out)))
+
+          if not LINK:
+              die('aucun lien')
+          {'export': do_export, 'apply': do_apply}[MODE]()
+          PYEOF
+          python3 routes.py
+      - uses: actions/upload-artifact@v5
+        with:
+          name: routes-${{ inputs.mode }}
+          path: out/
